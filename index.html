@@ -8,7 +8,10 @@
 <meta name="format-detection" content="telephone=no">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>⚔️ DUNGEON AI RPG ⚔️</title>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<!-- セキュリティ: 読み込み元を制限（自サイト / PeerJS CDN / Base44プレビューのブリッジ） -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://app.base44.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="preconnect" href="https://unpkg.com" crossorigin>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous" defer></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -1507,9 +1510,10 @@ function loadDungeonRoom(index) {
 function dungeonLog(msg) {
   const log = document.getElementById('dungeon-log');
   const div = document.createElement('div');
-  div.innerHTML = msg;
+  div.textContent = msg;
   div.style.padding = '2px 0';
   log.prepend(div);
+  while (log.childElementCount > MAX_LOG_LINES) log.removeChild(log.lastElementChild);
 }
 
 // =============================================
@@ -1616,12 +1620,17 @@ function _doStartEncounterUI(tmpl) {
 // =============================================
 //  バトルUI
 // =============================================
+// ログはAI応答やプレイヤー名など外部由来の文字列を含むため、
+// innerHTMLではなくtextContentで描画する（HTML注入対策）
+const MAX_LOG_LINES = 200;
+
 function battleLog(msg, type='system') {
   const log = document.getElementById('battle-log');
   const div = document.createElement('div');
   div.className = 'log-line log-' + type;
-  div.innerHTML = msg;
+  div.textContent = msg;
   log.appendChild(div);
+  if (log.childElementCount > MAX_LOG_LINES) log.removeChild(log.firstElementChild);
   log.scrollTop = log.scrollHeight;
 }
 
@@ -2212,7 +2221,12 @@ function mpJoinRoom() {
 }
 
 function setupMpConn() {
-  mpConn.on('data', raw => handleMpData(JSON.parse(raw)));
+  // 受信データは相手が自由に送れるため、パース失敗と不正な形を無視する
+  mpConn.on('data', raw => {
+    let data;
+    try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return; }
+    handleMpData(data);
+  });
   mpConn.on('close', () => { mpLog('⚠ 相手が切断しました','system'); mpBattleActive=false; });
 }
 
@@ -2220,15 +2234,27 @@ function mpSend(data) { if (mpConn && mpConn.open) mpConn.send(JSON.stringify(da
 function myStats() { const p=G.player; return {hp:p.hp,maxHp:p.maxHp,mp:p.mp,maxMp:p.maxMp,atk:p.atk,def:p.def,level:p.level}; }
 
 function handleMpData(data) {
+  if (!data || typeof data !== 'object') return;
   if (data.type === 'hello') {
-    mpOppState = { name: escHtml(data.name || '???'), ...data.stats };
+    mpOppState = { name: String(data.name || '???').slice(0, 20), ...mpSafeStats(data.stats) };
     startMpBattle();
   } else if (data.type === 'action') {
     handleMpOppAction(data);
   } else if (data.type === 'sync') {
-    mpOppState = { ...mpOppState, ...data.stats };
+    mpOppState = { ...mpOppState, ...mpSafeStats(data.stats) };
     updateMpUI();
   }
+}
+
+// 相手から届いた数値を検証・範囲制限して取り込む
+function mpSafeStats(stats) {
+  const out = {};
+  if (!stats || typeof stats !== 'object') return out;
+  ['hp','maxHp','mp','maxMp','atk','def','level'].forEach(k => {
+    const v = Number(stats[k]);
+    if (Number.isFinite(v)) out[k] = Math.max(0, Math.min(99999, Math.floor(v)));
+  });
+  return out;
 }
 
 function startMpBattle() {
@@ -2288,8 +2314,9 @@ function mpLog(msg, type='system') {
   const log=document.getElementById('mp-battle-log');
   const div=document.createElement('div');
   div.className='log-line log-'+type;
-  div.innerHTML=msg;
+  div.textContent=msg; // 対戦相手から届く文字列を含むためtextContentで描画
   log.appendChild(div);
+  if (log.childElementCount > MAX_LOG_LINES) log.removeChild(log.firstElementChild);
   log.scrollTop=log.scrollHeight;
 }
 
@@ -2336,7 +2363,7 @@ function handleMpOppAction(data) {
   if (data.action==='surrender') { mpLog(`🏳 ${op.name}が降参した！`,'enemy'); mpEndBattle(true); return; }
   if (data.action==='heal')      { mpLog(`💚 ${op.name}がHPを回復した！`,'enemy'); }
   else {
-    const realDmg = Math.max(1, data.damage || 10);
+    const realDmg = Math.max(1, Math.min(999, Number(data.damage) || 10));
     my.hp = Math.max(0,my.hp-realDmg);
     mpLog(`💥 ${op.name}の攻撃！ ${my.name}に${realDmg}ダメージ！`,'enemy');
     if (my.hp<=0) { mpEndBattle(false); return; }
@@ -2843,7 +2870,10 @@ function calcDmg(atk, def) {
 }
 function pct(cur, max) { return Math.max(0,Math.min(100,(cur/max)*100)).toFixed(1)+'%'; }
 function pctBar(id, cur, max) { const el=document.getElementById(id); if(el) el.style.width=pct(cur,max); }
-function set(id, val) { const el=document.getElementById(id); if(el) el.textContent=val; }
+function set(id, val) {
+  const el=document.getElementById(id);
+  if(el && el.textContent!==String(val)) el.textContent=val; // 変化なしならDOM更新を省く
+}
 function randInt(a, b) { return Math.floor(Math.random()*(b-a+1))+a; }
 function delay(ms) { return new Promise(r=>setTimeout(r,ms)); }
 
@@ -2977,7 +3007,8 @@ function saveScore(won) {
 
 function loadScores() {
   try {
-    return JSON.parse(localStorage.getItem('dungeonAI_scores') || '[]');
+    const data = JSON.parse(localStorage.getItem('dungeonAI_scores') || '[]');
+    return Array.isArray(data) ? data : [];
   } catch { return []; }
 }
 
@@ -2988,9 +3019,9 @@ function renderHighScores() {
   if (!scores.length) { list.innerHTML = '<div style="color:#555;">記録なし</div>'; return; }
   list.innerHTML = scores.slice(0, 5).map((s, i) => `
     <div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid #111122;">
-      <span>${i+1}. ${s.classIcon}${s.name} Lv${s.level}</span>
+      <span>${i+1}. ${escHtml(s.classIcon || '')}${escHtml(s.name)} Lv${escHtml(s.level)}</span>
       <span>${s.won ? '<span style="color:#44ff88">CLEAR</span>' : '<span style="color:#ff6666">OVER</span>'}
-        <span class="gold">💰${s.gold}</span> ${s.date}</span>
+        <span class="gold">💰${escHtml(s.gold)}</span> ${escHtml(s.date)}</span>
     </div>
   `).join('');
 }
