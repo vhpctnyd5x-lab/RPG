@@ -1355,8 +1355,7 @@ const G = {
 //  初期化
 // =============================================
 window.onload = () => {
-  const saved = localStorage.getItem('dungeonAI_apiKey');
-  if (saved) document.getElementById('api-key-input').value = saved;
+  localStorage.removeItem('dungeonAI_apiKey');
   initGearSVG();
   showScreen('title');
   renderHighScores();
@@ -1383,7 +1382,6 @@ function showClassSelect() {
   const name = document.getElementById('player-name-input').value.trim() || '冒険者';
   G.apiKey = key;
   G._pendingName = name;
-  if (key) localStorage.setItem('dungeonAI_apiKey', key);
   renderClassSelect();
   showScreen('class-select');
 }
@@ -1437,7 +1435,6 @@ function startRandomDungeon() {
   const key = document.getElementById('api-key-input').value.trim();
   const name = document.getElementById('player-name-input').value.trim() || '冒険者';
   G.apiKey = key;
-  if (key) localStorage.setItem('dungeonAI_apiKey', key);
   G.playerClass = G.playerClass || 'warrior';
   if (typeof resetPlayer === 'function') resetPlayer(name);
   else {
@@ -2170,7 +2167,6 @@ function showMultiplayerLobby() {
   const key = document.getElementById('api-key-input').value.trim();
   const name = document.getElementById('player-name-input').value.trim() || '冒険者';
   G.apiKey = key;
-  if (key) localStorage.setItem('dungeonAI_apiKey', key);
   resetPlayer(name);
   showScreen('mp-lobby');
 }
@@ -2212,21 +2208,56 @@ function mpJoinRoom() {
 }
 
 function setupMpConn() {
-  mpConn.on('data', raw => handleMpData(JSON.parse(raw)));
+  mpConn.on('data', raw => {
+    if (typeof raw === 'string' && raw.length > 4096) {
+      mpLog('⚠ 相手から不正なデータを受信しました', 'system');
+      return;
+    }
+    try {
+      handleMpData(typeof raw === 'string' ? JSON.parse(raw) : raw);
+    } catch {
+      mpLog('⚠ 相手から不正なデータを受信しました', 'system');
+    }
+  });
   mpConn.on('close', () => { mpLog('⚠ 相手が切断しました','system'); mpBattleActive=false; });
 }
 
 function mpSend(data) { if (mpConn && mpConn.open) mpConn.send(JSON.stringify(data)); }
 function myStats() { const p=G.player; return {hp:p.hp,maxHp:p.maxHp,mp:p.mp,maxMp:p.maxMp,atk:p.atk,def:p.def,level:p.level}; }
 
+function validMpStats(stats) {
+  if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return null;
+  const limits = {hp:99999,maxHp:99999,mp:99999,maxMp:99999,atk:9999,def:9999,level:9999};
+  const clean = {};
+  for (const [key, limit] of Object.entries(limits)) {
+    if (!Number.isSafeInteger(stats[key]) || stats[key] < 0 || stats[key] > limit) return null;
+    clean[key] = stats[key];
+  }
+  if (clean.maxHp < 1 || clean.maxMp < 1 || clean.hp > clean.maxHp || clean.mp > clean.maxMp) return null;
+  return clean;
+}
+
+function safeMpName(value) {
+  if (typeof value !== 'string') return '???';
+  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32) || '???';
+}
+
 function handleMpData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
   if (data.type === 'hello') {
-    mpOppState = { name: escHtml(data.name || '???'), ...data.stats };
+    const stats = validMpStats(data.stats);
+    if (!stats) return;
+    mpOppState = { ...stats, name: safeMpName(data.name) };
     startMpBattle();
   } else if (data.type === 'action') {
+    if (!['surrender','heal','attack','skill_fire','skill_thunder','skill_blizzard','skill_mega'].includes(data.action)) return;
+    if (data.action !== 'surrender' && data.action !== 'heal'
+        && (!Number.isSafeInteger(data.damage) || data.damage < 0 || data.damage > 99999)) return;
     handleMpOppAction(data);
   } else if (data.type === 'sync') {
-    mpOppState = { ...mpOppState, ...data.stats };
+    const stats = validMpStats(data.stats);
+    if (!stats) return;
+    mpOppState = { ...mpOppState, ...stats };
     updateMpUI();
   }
 }
@@ -2280,15 +2311,11 @@ function mpCloseSkill() {
   document.getElementById('mp-skill-menu').style.display='none';
 }
 
-function escHtml(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
-
 function mpLog(msg, type='system') {
   const log=document.getElementById('mp-battle-log');
   const div=document.createElement('div');
   div.className='log-line log-'+type;
-  div.innerHTML=msg;
+  div.textContent=String(msg);
   log.appendChild(div);
   log.scrollTop=log.scrollHeight;
 }
@@ -2336,7 +2363,7 @@ function handleMpOppAction(data) {
   if (data.action==='surrender') { mpLog(`🏳 ${op.name}が降参した！`,'enemy'); mpEndBattle(true); return; }
   if (data.action==='heal')      { mpLog(`💚 ${op.name}がHPを回復した！`,'enemy'); }
   else {
-    const realDmg = Math.max(1, data.damage || 10);
+    const realDmg = Math.max(1, data.damage);
     my.hp = Math.max(0,my.hp-realDmg);
     mpLog(`💥 ${op.name}の攻撃！ ${my.name}に${realDmg}ダメージ！`,'enemy');
     if (my.hp<=0) { mpEndBattle(false); return; }
